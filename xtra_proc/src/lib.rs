@@ -1,15 +1,11 @@
 extern crate proc_macro;
 
 use proc_macro::TokenStream;
-
-use quote::format_ident;
-use quote::quote;
-
-use syn::parse::Parse;
-use syn::parse::ParseStream;
-use syn::parse::Result;
+use quote::{format_ident, quote};
+use syn::parse::{Parse, ParseStream, Result};
 use syn::*;
 
+// Parse either a struct or an impl block after #[actor]
 enum Item {
     Struct(ItemStruct),
     Impl(ItemImpl),
@@ -20,11 +16,9 @@ impl Parse for Item {
         let lookahead = input.lookahead1();
 
         Ok(if lookahead.peek(Token![impl]) {
-            let item: ItemImpl = input.parse()?;
-            Item::Impl(item)
+            Item::Impl(input.parse()?)
         } else {
-            let item: ItemStruct = input.parse()?;
-            Item::Struct(item)
+            Item::Struct(input.parse()?)
         })
     }
 }
@@ -63,7 +57,15 @@ fn actor_struct(item_struct: ItemStruct) -> proc_macro2::TokenStream {
             #(#attrs)*
             pub struct #ident #generics #fields #semi_token
 
-            impl ::xtra::Actor for #ident {}
+            impl ::xtra::Actor for #ident {
+                type Stop = ();
+
+                fn stopped(self) -> ::std::pin::Pin<
+                    Box<dyn ::std::future::Future<Output = Self::Stop> + Send>
+                > {
+                    Box::pin(async {})
+                }
+            }
         }
     }
 }
@@ -75,75 +77,54 @@ fn actor_impl(item_impl: ItemImpl) -> proc_macro2::TokenStream {
     let non_handler_methods = item_impl
         .items
         .iter()
-        .filter(handler_function)
+        .filter(|x: &&syn::ImplItem| handler_function(x))
+        .cloned()
         .collect::<Vec<_>>();
 
     let handler_methods = item_impl
         .items
         .iter()
         .filter(|x| !handler_function(x))
+        .cloned()
         .collect::<Vec<_>>();
 
-    let method_new = non_handler_methods.iter().find(|x| {
-        if let ImplItem::Method(x) = x {
-            if x.sig.ident.to_string() == "new" {
-                return true;
-            }
-        }
-        false
-    });
-
-    let method_new = match method_new {
-        Some(ImplItem::Method(x)) => x,
-        _ => panic!("Actor must have a `new` method"),
-    };
+    let method_new = non_handler_methods
+        .iter()
+        .find_map(|it| match it {
+            ImplItem::Fn(f) if f.sig.ident == "new" => Some(f),
+            _ => None,
+        })
+        .expect("Actor must have a `new` method");
 
     let args = method_new
         .sig
         .inputs
         .iter()
-        .filter(|x| matches!(x, FnArg::Typed(_)))
+        .filter_map(|arg| match arg {
+            FnArg::Typed(t) => Some(t.clone()),
+            _ => None,
+        })
         .collect::<Vec<_>>();
 
-    let arglist = args.iter().map(|x| match x {
-        FnArg::Typed(x) => x.pat.clone(),
-        _ => unreachable!(),
-    });
+    let arglist_clone = args.iter().map(|t| t.pat.clone());
+    let message_structs = generate_message_structs(&name, &handler_methods);
+    let handlers = generate_handlers(&name, &handler_methods);
+    let api_methods = generate_api_methods(&name, &handler_methods);
 
-    let arglist_clone = arglist.clone().map(|x| quote!(#x.clone()));
-
-    let actor_creator = quote! {
-        pub fn new<S: ::xtra::spawn::Spawner>(spawner: &mut S, #(#args),*) -> Self {
-            use ::xtra::Actor;
-
-            Self {
-                addr: #mod_name::#name::new(#(#arglist),*).create(None).spawn(spawner),
-            }
-        }
-
-        pub fn cluster<S: ::xtra::spawn::Spawner>(
-            spawner: &mut S,
-            cluster_size: usize,
-            #(#args),*
-        ) -> (::xtra::Context<#mod_name::#name>, Self) {
-            use ::xtra::Actor;
-            let (addr, mut ctx) = ::xtra::Context::<#mod_name::#name>::new(None);
-            for _ in 0..cluster_size {
-                spawner.spawn(ctx.attach(#mod_name::#name::new(#(#arglist_clone),*)));
-            }
-
-            (ctx, Self { addr })
+    // Instead of a Spawner generic, provide a simple start function using spawn_tokio
+    let starter = quote! {
+        pub fn start_tokio(#(#args),*) -> Self {
+            let addr = ::xtra::spawn_tokio(
+                #mod_name::#name::new(#(#arglist_clone),*),
+                ::xtra::Mailbox::unbounded()
+            );
+            Self { addr }
         }
     };
-
-    let message_structs = generate_message_structs(&name, handler_methods.clone());
-    let handlers = generate_handlers(&name, handler_methods.clone());
-    let api_methods = generate_api_methods(&name, handler_methods.clone());
 
     quote! {
         impl #mod_name::#name {
             #(#non_handler_methods)*
-
             #(#handler_methods)*
         }
 
@@ -156,132 +137,93 @@ fn actor_impl(item_impl: ItemImpl) -> proc_macro2::TokenStream {
         #handlers
 
         impl #name {
-            #actor_creator
-
+            #starter
             #(#api_methods)*
         }
     }
 }
 
-fn generate_api_methods(
-    actor_name: &Ident,
-    items: Vec<&ImplItem>,
-) -> Vec<proc_macro2::TokenStream> {
+fn generate_api_methods(actor_name: &Ident, items: &[ImplItem]) -> Vec<proc_macro2::TokenStream> {
     items
         .iter()
         .map(|x| generate_api_method(actor_name, x))
-        .collect::<Vec<_>>()
+        .collect()
 }
 
 fn generate_api_method(actor_name: &Ident, item: &ImplItem) -> proc_macro2::TokenStream {
     let item = match item {
-        ImplItem::Method(x) => x,
-        _ => panic!("tried to generate struct for non fn handler"),
+        ImplItem::Fn(x) => x,
+        _ => panic!("tried to generate API for non-fn handler"),
     };
 
     let fn_name = item.sig.ident.clone();
     let msg_name = format_ident!("__{}__{}", actor_name, fn_name);
 
-    let args = item
+    let args_typed = item
         .sig
         .inputs
         .iter()
-        .filter(|x| matches!(x, FnArg::Typed(_)))
+        .filter_map(|x| match x {
+            FnArg::Typed(t) => Some(t.clone()),
+            _ => None,
+        })
         .collect::<Vec<_>>();
 
     let ret_type = &item.sig.output;
 
-    let arglist = args.iter().map(|x| match x {
-        FnArg::Typed(x) => x.pat.clone(),
-        _ => unreachable!(),
-    });
-
-    let arglist_clone = arglist.clone();
-
-    let no_wait_fn_name = format_ident!("{}_no_wait", &fn_name);
+    let arg_pats = args_typed.iter().map(|t| t.pat.clone());
 
     quote! {
-        pub async fn #fn_name(&self, #(#args),*) #ret_type {
-            self.addr.send(#msg_name {
-                #(#arglist),*
-            }).await.expect("Actor has died.")
-        }
-
-        pub fn #no_wait_fn_name(&self, #(#args),*) {
-            self.addr.do_send(#msg_name {
-                #(#arglist_clone),*
-            }).expect("Actor has died.");
+        pub async fn #fn_name(&self, #(#args_typed),*) #ret_type {
+            self.addr
+                .send(#msg_name { #(#arg_pats),* })
+                .await
+                .expect("Actor has died")
         }
     }
 }
 
-fn generate_message_structs(actor_name: &Ident, items: Vec<&ImplItem>) -> proc_macro2::TokenStream {
-    let msg_structs = items
-        .iter()
-        .map(|x| generate_msg_struct(actor_name, x))
-        .collect::<Vec<_>>();
-
-    quote! {
-        #(#msg_structs)*
-    }
+fn generate_message_structs(actor_name: &Ident, items: &[ImplItem]) -> proc_macro2::TokenStream {
+    let msg_structs = items.iter().map(|x| generate_msg_struct(actor_name, x));
+    quote! { #(#msg_structs)* }
 }
 
 fn generate_msg_struct(actor_name: &Ident, item: &ImplItem) -> proc_macro2::TokenStream {
     let item = match item {
-        ImplItem::Method(x) => x,
+        ImplItem::Fn(x) => x,
         _ => panic!("tried to generate struct for non fn handler"),
     };
 
     let fn_name = item.sig.ident.clone();
     let msg_name = format_ident!("__{}__{}", actor_name, fn_name);
 
-    let args = item
+    let args_typed = item
         .sig
         .inputs
         .iter()
-        .filter(|x| matches!(x, FnArg::Typed(_)))
+        .filter_map(|x| match x {
+            FnArg::Typed(t) => Some(t.clone()),
+            _ => None,
+        })
         .collect::<Vec<_>>();
-
-    let xtra_msg_impl = match &item.sig.output {
-        ReturnType::Default => quote! {
-            impl ::xtra::Message for #msg_name {
-                type Result = ();
-            }
-        },
-        ReturnType::Type(_, t) => quote! {
-            impl ::xtra::Message for #msg_name {
-                type Result = #t;
-            }
-        },
-    };
 
     quote! {
         #[doc(hidden)]
         #[allow(non_camel_case_types)]
         struct #msg_name {
-            #(#args),*
+            #(#args_typed),*
         }
-
-        #[doc(hidden)]
-        #[allow(non_snake_case)]
-        #xtra_msg_impl
     }
 }
 
-fn generate_handlers(actor_name: &Ident, items: Vec<&ImplItem>) -> proc_macro2::TokenStream {
-    let handlers = items
-        .iter()
-        .map(|x| generate_handler(actor_name, x))
-        .collect::<Vec<_>>();
-
-    quote! {
-        #(#handlers)*
-    }
+fn generate_handlers(actor_name: &Ident, items: &[ImplItem]) -> proc_macro2::TokenStream {
+    let handlers = items.iter().map(|x| generate_handler(actor_name, x));
+    quote! { #(#handlers)* }
 }
 
 fn generate_handler(actor_name: &Ident, item: &ImplItem) -> proc_macro2::TokenStream {
     let item = match item {
-        ImplItem::Method(x) => x,
+        ImplItem::Fn(x) => x,
         _ => panic!("tried to generate struct for non fn handler"),
     };
 
@@ -289,32 +231,40 @@ fn generate_handler(actor_name: &Ident, item: &ImplItem) -> proc_macro2::TokenSt
     let msg_name = format_ident!("__{}__{}", actor_name, fn_name);
     let mod_name = format_ident!("__Actor{}", actor_name);
 
-    let args = item
+    let args_typed = item
         .sig
         .inputs
         .iter()
-        .filter(|x| matches!(x, FnArg::Typed(_)))
+        .filter_map(|x| match x {
+            FnArg::Typed(t) => Some(t.clone()),
+            _ => None,
+        })
         .collect::<Vec<_>>();
 
-    let arglist = args
-        .iter()
-        .map(|x| match x {
-            FnArg::Typed(x) => x.pat.clone(),
-            _ => unreachable!(),
-        })
-        .map(|x| {
-            quote! {
-                args.#x
-            }
-        });
+    let arg_names_from_struct = args_typed.iter().map(|t| {
+        let pat = &t.pat;
+        quote! { args.#pat }
+    });
+
+    let return_ty = match &item.sig.output {
+        ReturnType::Default => parse_quote! { () },
+        ReturnType::Type(_, ty) => (*ty).clone(),
+    };
 
     quote! {
-        #[async_trait]
         impl ::xtra::Handler<#msg_name> for #mod_name::#actor_name {
-            async fn handle(&mut self, args: #msg_name, _: &mut ::xtra::Context<Self>)
-                -> <#msg_name as ::xtra::Message>::Result
-            {
-                self.#fn_name(#(#arglist),*).await
+            type Return = #return_ty;
+
+            fn handle<'a>(
+                &'a mut self,
+                args: #msg_name,
+                _ctx: &mut ::xtra::Context<Self>
+            ) -> ::core::pin::Pin<
+                Box<dyn ::core::future::Future<Output = Self::Return> + Send + 'a>
+            > {
+                Box::pin(async move {
+                    self.#fn_name(#(#arg_names_from_struct),*).await
+                })
             }
         }
     }
@@ -323,24 +273,22 @@ fn generate_handler(actor_name: &Ident, item: &ImplItem) -> proc_macro2::TokenSt
 fn get_name(block: &ItemImpl) -> proc_macro2::Ident {
     let self_ty_path = match &*block.self_ty {
         Type::Path(path) => &path.path,
-        _ => panic!(),
+        _ => panic!("unsupported self type in #[actor] impl"),
     };
-
     self_ty_path.segments.last().unwrap().ident.clone()
 }
 
-fn handler_function(x: &&ImplItem) -> bool {
-    if let ImplItem::Method(x) = x {
-        let ident = x
-            .attrs
-            .iter()
-            .map(|x| x.path.segments.last().unwrap().ident.to_string())
-            .collect::<Vec<_>>();
-
-        if ident.contains(&"handler".to_string()) {
-            return false;
-        }
+fn handler_function(x: &ImplItem) -> bool {
+    if let ImplItem::Fn(f) = x {
+        let has_handler_attr = f.attrs.iter().any(|a| {
+            a.path()
+                .segments
+                .last()
+                .map(|s| s.ident == "handler")
+                .unwrap_or(false)
+        });
+        !has_handler_attr
+    } else {
+        true
     }
-
-    true
 }

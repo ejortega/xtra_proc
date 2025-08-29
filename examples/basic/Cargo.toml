@@ -7,7 +7,7 @@ edition = "2018"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-xtra = { version = "0.5.1", features = ["with-tokio-1"] }
+xtra = { version = "0.6.0", features = ["tokio", "macros"] }
 xtra_proc = { path = "../../xtra_proc" }
 async-trait = "0.1.50"
 tokio = { version = "1.5.0", features = ["full"] }
